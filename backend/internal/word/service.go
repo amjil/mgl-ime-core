@@ -54,12 +54,44 @@ func NewService(store Store, cacheCapacity int) *Service {
 
 func (s *Service) GetCandidates(word string) ([]store.ScoredWord, error) {
 	s.syncUserOverlayCache()
-	return s.lookup("c:"+word, word, s.store.GetCandidates), nil
+	return correctScoredList(s.lookup("c:"+word, word, s.store.GetCandidates)), nil
 }
 
 func (s *Service) GetNextWords(word string) ([]store.ScoredWord, error) {
 	s.syncUserOverlayCache()
-	return s.lookup("n:"+word, word, s.store.GetNextWords), nil
+	return correctScoredList(s.lookup("n:"+word, word, s.store.GetNextWords)), nil
+}
+
+// correctScoredList rewrites known misspellings to their standard spelling.
+// When a corrected word is already in the list, only the first position is kept
+// and it takes the higher order of the two entries. Dictionary order is preserved.
+// The input must be a fresh slice (lookup always returns a clone).
+func correctScoredList(values []store.ScoredWord) []store.ScoredWord {
+	changed := false
+	for _, sw := range values {
+		if mongol.CorrectWord(sw.Word) != sw.Word {
+			changed = true
+			break
+		}
+	}
+	if !changed {
+		return values
+	}
+
+	out := make([]store.ScoredWord, 0, len(values))
+	index := make(map[string]int, len(values))
+	for _, sw := range values {
+		sw.Word = mongol.CorrectWord(sw.Word)
+		if i, ok := index[sw.Word]; ok {
+			if sw.Order > out[i].Order {
+				out[i].Order = sw.Order
+			}
+			continue
+		}
+		index[sw.Word] = len(out)
+		out = append(out, sw)
+	}
+	return out
 }
 
 func (s *Service) syncUserOverlayCache() {
@@ -103,6 +135,16 @@ func (s *Service) AddUserScoredWord(word store.ScoredWord, nextWords []store.Sco
 	if !ok {
 		return store.ErrUserDictNotConfigured
 	}
+
+	// Store the standard spelling so feedback never writes a known misspelling back.
+	word.Word = mongol.CorrectWord(word.Word)
+	correctedNext := make([]store.ScoredWord, len(nextWords))
+	for i, nw := range nextWords {
+		nw.Word = mongol.CorrectWord(nw.Word)
+		correctedNext[i] = nw
+	}
+	nextWords = correctedNext
+
 	keys := mongol.CandidateKeys(word.Word)
 	if len(keys) == 0 {
 		return errors.New("word is required")
